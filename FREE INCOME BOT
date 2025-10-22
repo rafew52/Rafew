@@ -1,0 +1,348 @@
+# bot.py
+import telebot
+from telebot import types
+import sqlite3, time, os
+
+# ----------------------
+# CONFIGURATION
+# ----------------------
+BOT_TOKEN = "8149648971:AAHgIK8b6taR33JdBVQbSWwUalmQfxwr43c"
+OWNER_ID = 7822567661
+WELCOME_IMAGE = "welcome.jpg"
+
+# Required group usernames
+GROUPS = ["nogod_freeincome5", "payout_bd24"]
+
+DB = "bot_database.db"
+MIN_WITHDRAW = 1200.0
+
+bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+
+# ----------------------
+# DATABASE SETUP
+# ----------------------
+conn = sqlite3.connect(DB, check_same_thread=False)
+cur = conn.cursor()
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT,
+    first_name TEXT,
+    balance REAL DEFAULT 0,
+    referred_by INTEGER DEFAULT NULL,
+    ref_count INTEGER DEFAULT 0,
+    ref_rewarded INTEGER DEFAULT 0,
+    joined_groups INTEGER DEFAULT 0,
+    created_at INTEGER
+)
+""")
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS withdrawals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER,
+    amount REAL,
+    method TEXT,
+    number TEXT,
+    status TEXT,
+    created_at INTEGER
+)
+""")
+conn.commit()
+
+# ----------------------
+# UTILITIES
+# ----------------------
+def now_ts():
+    return int(time.time())
+
+def ensure_user(u):
+    if u is None:
+        return
+    cur.execute("SELECT 1 FROM users WHERE user_id=?", (u.id,))
+    if not cur.fetchone():
+        cur.execute("INSERT INTO users (user_id, username, first_name, created_at) VALUES (?, ?, ?, ?)",
+                    (u.id, u.username or "", u.first_name or "", now_ts()))
+        conn.commit()
+
+def get_balance(uid):
+    cur.execute("SELECT balance FROM users WHERE user_id=?", (uid,))
+    r = cur.fetchone()
+    return float(r[0]) if r else 0.0
+
+def add_balance(uid, amount):
+    cur.execute("UPDATE users SET balance = balance + ? WHERE user_id=?", (amount, uid))
+    conn.commit()
+
+def set_referred_by(uid, ref_id):
+    cur.execute("UPDATE users SET referred_by=? WHERE user_id=? AND referred_by IS NULL", (ref_id, uid))
+    conn.commit()
+
+def increment_ref_count(ref_id):
+    cur.execute("UPDATE users SET ref_count = ref_count + 1 WHERE user_id=?", (ref_id,))
+    conn.commit()
+
+def mark_ref_rewarded(uid):
+    cur.execute("UPDATE users SET ref_rewarded=1 WHERE user_id=?", (uid,))
+    conn.commit()
+
+def ref_rewarded(uid):
+    cur.execute("SELECT ref_rewarded FROM users WHERE user_id=?", (uid,))
+    r = cur.fetchone()
+    return bool(r and r[0]==1)
+
+def get_total_users():
+    cur.execute("SELECT COUNT(*) FROM users")
+    return cur.fetchone()[0]
+
+def get_total_withdrawals_completed():
+    cur.execute("SELECT COUNT(*) FROM withdrawals WHERE status='approved'")
+    return cur.fetchone()[0]
+
+# ----------------------
+# START COMMAND
+# ----------------------
+@bot.message_handler(commands=["start"])
+def start_cmd(message):
+    args = message.text.split()
+    ref_id = None
+    if len(args) > 1:
+        try:
+            ref_id = int(args[1])
+        except:
+            ref_id = None
+
+    u = message.from_user
+    ensure_user(u)
+
+    if ref_id and ref_id != u.id:
+        set_referred_by(u.id, ref_id)
+
+    balance = get_balance(u.id)
+    if balance < 1:
+        add_balance(u.id, 60.0)
+
+    # Send welcome image and message
+    caption = (
+        "স্বাগতম আমাদের বট এ 🌶️\n"
+        "আমাদের বট এ আপনারা খুব সহজেই রেফার করে টাকা ইনকাম করতে পারবেন 😍🤑\n\n"
+        "/start করার সাথে সাথে আপনারা ফ্রী তেই ৬০ টাকা পেয়ে গেছেন 💸\n\n"
+        "🔗 নিচের গ্রুপগুলোতে জয়েন করুন:\n"
+        "👉 https://t.me/nogod_freeincome5\n"
+        "👉 https://t.me/payout_bd24\n\n"
+        "জয়েন করার পর নিচের ✅ চেক বাটনে ক্লিক করুন!"
+    )
+
+    if os.path.exists(WELCOME_IMAGE):
+        with open(WELCOME_IMAGE, "rb") as img:
+            bot.send_photo(message.chat.id, img, caption=caption)
+    else:
+        bot.send_message(message.chat.id, caption)
+
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("✅ চেক", callback_data="check_join"))
+    bot.send_message(message.chat.id, "গ্রুপ জয়েন সম্পন্ন হলে নিচের চেক বাটন চাপুন:", reply_markup=kb)
+
+# ----------------------
+# CHECK JOIN CALLBACK
+# ----------------------
+@bot.callback_query_handler(func=lambda c: c.data == "check_join")
+def check_join_cb(call):
+    uid = call.from_user.id
+    ensure_user(call.from_user)
+
+    all_ok = True
+    for g in GROUPS:
+        try:
+            member = bot.get_chat_member(f"@{g}", uid)
+            if member.status in ("left", "kicked"):
+                all_ok = False
+        except:
+            all_ok = False
+
+    if not all_ok:
+        bot.answer_callback_query(call.id, "আপনি এখনও সব গ্রুপে জয়েন করেননি!", show_alert=True)
+        return
+
+    cur.execute("SELECT joined_groups FROM users WHERE user_id=?", (uid,))
+    if cur.fetchone()[0] == 1:
+        bot.answer_callback_query(call.id, "আপনি ইতিমধ্যে যাচাই করেছেন!", show_alert=True)
+        return
+
+    cur.execute("UPDATE users SET joined_groups=1 WHERE user_id=?", (uid,))
+    conn.commit()
+
+    add_balance(uid, 70.0)
+    bot.send_message(uid, "🎉 যাচাই সফল! আপনি অতিরিক্ত ৭০ টাকা পেয়েছেন ✅")
+
+    cur.execute("SELECT referred_by FROM users WHERE user_id=?", (uid,))
+    r = cur.fetchone()
+    if r and r[0]:
+        ref = r[0]
+        if not ref_rewarded(uid):
+            add_balance(ref, 50.0)
+            increment_ref_count(ref)
+            mark_ref_rewarded(uid)
+            try:
+                bot.send_message(ref, "🎁 আপনার রেফারে একজন জয়েন করেছে! আপনি পেয়েছেন ৫০ টাকা 💰")
+            except:
+                pass
+
+# ----------------------
+# BALANCE
+# ----------------------
+@bot.message_handler(commands=["balance"])
+def balance_cmd(message):
+    ensure_user(message.from_user)
+    bal = get_balance(message.from_user.id)
+    cur.execute("SELECT ref_count FROM users WHERE user_id=?", (message.from_user.id,))
+    rr = cur.fetchone()
+    refcount = rr[0] if rr else 0
+
+    txt = (
+        f"👤 USER: {message.from_user.first_name}\n"
+        f"🆔 ID: {message.from_user.id}\n"
+        f"💰 BALANCE: {bal:.2f} ৳\n"
+        f"👥 REFERRED: {refcount} জন"
+    )
+    bot.send_message(message.chat.id, txt)
+
+# ----------------------
+# REFER
+# ----------------------
+@bot.message_handler(commands=["refer"])
+def refer_cmd(message):
+    ensure_user(message.from_user)
+    ref_link = f"https://t.me/{bot.get_me().username}?start={message.from_user.id}"
+    cur.execute("SELECT ref_count FROM users WHERE user_id=?", (message.from_user.id,))
+    rr = cur.fetchone()
+    refcount = rr[0] if rr else 0
+
+    bot.send_message(
+        message.chat.id,
+        f"আপনার রেফার লিংক:\n{ref_link}\n\nরেফার করেছেন: {refcount} জন\nপ্রতি রেফার বোনাস: ৫০ টাকা 💸"
+    )
+
+# ----------------------
+# WITHDRAW
+# ----------------------
+@bot.message_handler(commands=["withdraw"])
+def withdraw_cmd(message):
+    ensure_user(message.from_user)
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("💸 NOGOD", callback_data="withdraw_nogod"))
+    kb.add(types.InlineKeyboardButton("💰 BKASH", callback_data="withdraw_bkash"))
+    bot.send_message(message.chat.id, "Withdraw মেথড সিলেক্ট করুন:", reply_markup=kb)
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("withdraw_"))
+def withdraw_cb(call):
+    uid = call.from_user.id
+    method = call.data.split("_")[1].upper()
+    bot.answer_callback_query(call.id)
+    msg = bot.send_message(uid, f"আপনি {method} বেছে নিয়েছেন।\nনম্বর ও পরিমাণ লিখুন:\n👉 উদাহরণ: 01XXXXXXXXX 1500")
+    bot.register_next_step_handler(msg, process_withdraw_step, method)
+
+def process_withdraw_step(message, method):
+    uid = message.from_user.id
+    try:
+        number, amount = message.text.strip().split()
+        amount = float(amount)
+    except:
+        bot.send_message(message.chat.id, "❌ ফরম্যাট ভুল! উদাহরণ: 01XXXXXXXXX 1500")
+        return
+
+    balance = get_balance(uid)
+    if amount < MIN_WITHDRAW:
+        bot.send_message(message.chat.id, f"❗ ন্যূনতম উত্তোলন {MIN_WITHDRAW} টাকা।")
+        return
+    if amount > balance:
+        bot.send_message(message.chat.id, f"❗ ব্যালেন্স পর্যাপ্ত নয়। আপনার ব্যালেন্স: {balance:.2f}৳")
+        return
+
+    cur.execute("INSERT INTO withdrawals (user_id, amount, method, number, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (uid, amount, method, number, "pending", now_ts()))
+    conn.commit()
+    wid = cur.lastrowid
+
+    bot.send_message(message.chat.id, f"✅ উইথড্র রিকোয়েস্ট সাবমিট হয়েছে!\nRequest ID: {wid}")
+
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("Approve", callback_data=f"admin_approve:{wid}"))
+    kb.add(types.InlineKeyboardButton("Deny", callback_data=f"admin_deny:{wid}"))
+
+    bot.send_message(
+        OWNER_ID,
+        f"📥 নতুন উইথড্র রিকোয়েস্ট\nUser: {uid}\nAmount: {amount}৳\nMethod: {method}\nNumber: {number}\nRequest ID: {wid}",
+        reply_markup=kb
+    )
+
+# ----------------------
+# ADMIN PANEL
+# ----------------------
+@bot.callback_query_handler(func=lambda c: c.data.startswith("admin_"))
+def admin_action_cb(call):
+    if call.from_user.id != OWNER_ID:
+        bot.answer_callback_query(call.id, "Unauthorized")
+        return
+
+    action, wid = call.data.split(":")
+    wid = int(wid)
+
+    cur.execute("SELECT user_id, amount, status FROM withdrawals WHERE id=?", (wid,))
+    row = cur.fetchone()
+    if not row:
+        bot.answer_callback_query(call.id, "Request not found")
+        return
+    uid, amount, status = row
+    if status != "pending":
+        bot.answer_callback_query(call.id, "Already processed")
+        return
+
+    if action == "admin_approve":
+        bal = get_balance(uid)
+        if amount > bal:
+            bot.send_message(call.message.chat.id, "❌ ব্যালেন্স পর্যাপ্ত নয়।")
+            return
+        add_balance(uid, -amount)
+        cur.execute("UPDATE withdrawals SET status='approved' WHERE id=?", (wid,))
+        conn.commit()
+        bot.send_message(uid, f"✅ আপনার উইথড্র #{wid} অনুমোদিত হয়েছে।")
+        bot.send_message(call.message.chat.id, f"Approved Request #{wid}")
+    else:
+        cur.execute("UPDATE withdrawals SET status='denied' WHERE id=?", (wid,))
+        conn.commit()
+        bot.send_message(uid, f"❌ আপনার উইথড্র #{wid} বাতিল করা হয়েছে।")
+        bot.send_message(call.message.chat.id, f"Denied Request #{wid}")
+
+# ----------------------
+# STATS (ADMIN)
+# ----------------------
+@bot.message_handler(commands=["stats"])
+def stats_cmd(message):
+    if message.from_user.id != OWNER_ID:
+        bot.send_message(message.chat.id, "Not allowed")
+        return
+    total = get_total_users()
+    completed = get_total_withdrawals_completed()
+    bot.send_message(message.chat.id, f"👥 Total users: {total}\n💸 Withdrawals completed: {completed}")
+
+# ----------------------
+# HELP
+# ----------------------
+@bot.message_handler(commands=["help"])
+def help_cmd(message):
+    bot.send_message(message.chat.id,
+        "/start - বট শুরু করুন\n"
+        "/balance - ব্যালেন্স দেখুন\n"
+        "/refer - রেফার লিংক\n"
+        "/withdraw - টাকা উত্তোলন\n"
+        "/stats - অ্যাডমিন তথ্য"
+    )
+
+# ----------------------
+# RUN
+# ----------------------
+if __name__ == "__main__":
+    print("Bot is running...")
+    bot.infinity_polling(timeout=60, long_polling_timeout=90)
